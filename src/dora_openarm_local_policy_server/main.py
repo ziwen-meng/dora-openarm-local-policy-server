@@ -116,11 +116,14 @@ def _prepare_request(
     state["last_event_ns"] = event_ns
     state["timing_index"] += 1
 
+    # Latency trace (wall clock, comparable across processes on this host).
+    metadata = dict(event["metadata"])
+    metadata["policy_node_received_timestamp_ns"] = time.time_ns()
     prepare_start_ns = time.perf_counter_ns()
     result = shm_writer.write(event["value"], event["metadata"], protected_resources)
     resource, payload_bytes = result.resource, result.bytes_written
     request = {"transport": SHM_RING_TRANSPORT, "shm": result.descriptor,
-               "metadata": event["metadata"]}
+               "metadata": metadata}
     ready_ns = time.perf_counter_ns()
 
     return _PreparedRequest(
@@ -442,6 +445,8 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
             shared["retained_resources"][prepared.request["shm"]["sequence"]] = prepared.resource
             plan = shared.get("execution_plan")
         wait_done_ns = time.perf_counter_ns()
+        # Latency trace: the observation leaves the latest-only queue here.
+        prepared.request["metadata"]["policy_node_dequeued_timestamp_ns"] = time.time_ns()
 
         control = session.prepare(prepared.generation, prepared.request["metadata"],
                                   prepared.request["shm"].get("task_prompt"), plan)
@@ -457,6 +462,7 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
         io.write(prepared.request_json + "\n")
         io.flush()
         request_sent_ns = time.perf_counter_ns()
+        request_sent_wall_ns = time.time_ns()
         last_request_sent_ns = request_sent_ns
 
         response = io.readline()
@@ -465,6 +471,11 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
             raise ConnectionError("Policy server disconnected")
         result = json.loads(response)
         response_parsed_ns = time.perf_counter_ns()
+        # Latency trace: session.complete copies `timing` into the chunk log.
+        result.setdefault("timing", {}).update(
+            policy_node_request_sent_timestamp_ns=request_sent_wall_ns,
+            policy_node_response_parsed_timestamp_ns=time.time_ns(),
+        )
         _validate_input_ack(prepared, result)
 
         with cond:
