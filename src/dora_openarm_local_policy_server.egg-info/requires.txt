@@ -1,4 +1,0 @@
-dora-rs>=0.3.9
-numpy
-pyarrow
-openarm-policy-runtime
